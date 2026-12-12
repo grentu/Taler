@@ -11,6 +11,7 @@ import '../../core/storage/taler_models.dart';
 import '../icons/taler_icon.dart';
 import '../theme/chat_tokens.dart';
 import '../theme/taler_theme.dart';
+import 'chat_search.dart';
 
 /// Серый чип по центру ленты: разделитель дат или служебное сообщение.
 class ChatDayChip extends StatelessWidget {
@@ -58,6 +59,8 @@ class MessageRow extends StatelessWidget {
   final double bubbleRadius;
   final VoidCallback? onActions;
   final ValueChanged<Rect?>? onBubbleActions;
+  final ChatSearch? search;
+  final VoidCallback? onOpenReply;
   final VoidCallback? onShowHistory;
   final VoidCallback? onRetry;
   final VoidCallback? onSwipeReply;
@@ -89,6 +92,8 @@ class MessageRow extends StatelessWidget {
     this.messageFontSize = 15.0,
     this.bubbleRadius = 20.0,
     this.senderAvatarUrl,
+    this.search,
+    this.onOpenReply,
     this.onShowHistory,
     this.onRetry,
     this.onSwipeReply,
@@ -149,6 +154,8 @@ class MessageRow extends StatelessWidget {
               peerReadMark: peerReadMark,
               fontSize: messageFontSize,
               cornerRadius: bubbleRadius,
+              search: search,
+              onOpenReply: onOpenReply,
               onShowHistory: onShowHistory,
               onRetry: onRetry,
               onOpenPhoto: onOpenPhoto,
@@ -529,6 +536,8 @@ class MessageBubble extends StatelessWidget {
   final int? peerReadMark;
   final double fontSize;
   final double cornerRadius;
+  final ChatSearch? search;
+  final VoidCallback? onOpenReply;
   final VoidCallback? onShowHistory;
   final VoidCallback? onRetry;
   final void Function(TalerAttachment photo)? onOpenPhoto;
@@ -549,6 +558,8 @@ class MessageBubble extends StatelessWidget {
     this.peerReadMark,
     this.fontSize = 15.0,
     this.cornerRadius = 20.0,
+    this.search,
+    this.onOpenReply,
     this.onShowHistory,
     this.onRetry,
     this.onOpenPhoto,
@@ -742,7 +753,7 @@ class MessageBubble extends StatelessWidget {
     }
     final reply = m.replyTo;
     if (reply != null) {
-      children.add(Container(
+      final preview = Container(
         margin: const EdgeInsets.fromLTRB(8, 8, 8, 0),
         padding: const EdgeInsets.fromLTRB(10, 4, 12, 4),
         decoration: BoxDecoration(
@@ -768,7 +779,18 @@ class MessageBubble extends StatelessWidget {
             ),
           ],
         ),
-      ));
+      );
+      children.add(onOpenReply == null
+          ? preview
+          : Semantics(
+              button: true,
+              label: 'Перейти к исходному сообщению',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onOpenReply,
+                child: preview,
+              ),
+            ));
     }
     for (final audio in audios) {
       final isLast = audio == audios.last;
@@ -787,6 +809,7 @@ class MessageBubble extends StatelessWidget {
     for (final file in files) {
       final isLast = file == files.last;
       children.add(_FileView(
+        search: search,
         attachment: file,
         out: out,
         palette: p,
@@ -816,6 +839,7 @@ class MessageBubble extends StatelessWidget {
               padding: EdgeInsets.fromLTRB(12, topPad, 12, 7),
               child: _LinkifiedText(
                 text: m.text,
+                search: search,
                 style: TextStyle(fontSize: fontSize, height: 1.4, color: fg),
                 linkColor: linkColor,
                 trailingSpacerWidth: meta.estimatedWidth + 6,
@@ -830,6 +854,7 @@ class MessageBubble extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(12, topPad, 12, 6),
           child: _LinkifiedText(
             text: m.text,
+            search: search,
             style: TextStyle(fontSize: fontSize, height: 1.4, color: fg),
             linkColor: linkColor,
             onOpenLink: onOpenLink,
@@ -1054,6 +1079,7 @@ class _PhotoView extends StatelessWidget {
 
 class _LinkifiedText extends StatefulWidget {
   final String text;
+  final ChatSearch? search;
   final TextStyle style;
   final Color linkColor;
   final double? trailingSpacerWidth;
@@ -1061,6 +1087,7 @@ class _LinkifiedText extends StatefulWidget {
 
   const _LinkifiedText({
     required this.text,
+    this.search,
     required this.style,
     required this.linkColor,
     this.trailingSpacerWidth,
@@ -1105,7 +1132,7 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
   @override
   Widget build(BuildContext context) {
     _clearRecognizers();
-    final spans = <InlineSpan>[];
+    final spans = <TextSpan>[];
     final text = widget.text;
     var cursor = 0;
 
@@ -1144,8 +1171,14 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
     if (cursor < text.length) {
       spans.add(TextSpan(text: text.substring(cursor)));
     }
+    final highlighted = widget.search?.highlight(
+      text,
+      spans,
+      TalerTheme.paletteOf(context).warning.withValues(alpha: 0.34),
+    );
+    final content = <InlineSpan>[...(highlighted ?? spans)];
     if (widget.trailingSpacerWidth != null) {
-      spans.add(
+      content.add(
         WidgetSpan(
           child: SizedBox(width: widget.trailingSpacerWidth, height: 12),
         ),
@@ -1153,13 +1186,14 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
     }
 
     return Text.rich(
-      TextSpan(children: spans),
+      TextSpan(children: content),
       style: widget.style,
     );
   }
 }
 
 class _FileView extends StatelessWidget {
+  final ChatSearch? search;
   final TalerAttachment attachment;
   final bool out;
   final TalerPalette palette;
@@ -1170,6 +1204,7 @@ class _FileView extends StatelessWidget {
   final VoidCallback? onTap;
 
   const _FileView({
+    required this.search,
     required this.attachment,
     required this.out,
     required this.palette,
@@ -1225,8 +1260,12 @@ class _FileView extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(
-                    name,
+                  Text.rich(
+                    TextSpan(children: search?.highlight(
+                      name,
+                      [TextSpan(text: name)],
+                      p.warning.withValues(alpha: 0.34),
+                    ) ?? [TextSpan(text: name)]),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: fg),

@@ -14,8 +14,10 @@ import '../icons/taler_icon.dart';
 import '../theme/chat_tokens.dart';
 import '../theme/taler_theme.dart';
 import '../widgets/chat_info_panel.dart';
+import '../widgets/chat_search.dart';
 import '../widgets/message_actions_overlay.dart';
 import '../widgets/message_bubble.dart';
+import '../widgets/message_timeline.dart';
 import '../widgets/photo_viewer_page.dart';
 import '../widgets/settings_components.dart';
 import '../widgets/video_player_page.dart';
@@ -73,7 +75,17 @@ class _ChatScreenState extends State<ChatScreen> {
   final Stopwatch _voiceStopwatch = Stopwatch();
   final List<double> _voiceSamples = <double>[];
   Timer? _voiceTimer;
-  String _query = '';
+  ChatSearch? _search;
+  String? _selectedHitId;
+  String? _quoteId;
+  Timer? _quoteTimer;
+  int _jumpRequest = 0;
+  bool _awayFromBottom = false;
+  bool _initialLoading = false;
+  bool _initialFailed = false;
+  bool _loadingOlder = false;
+  bool _olderFailed = false;
+  int _historyRequest = 0;
   double? _measuredBottomHeight;
   DateTime _lastTypingSent = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -130,9 +142,11 @@ class _ChatScreenState extends State<ChatScreen> {
       _selectedIds.clear();
       _replyingTo = null;
       _editingMessage = null;
-      _showSearch = false;
-      _query = '';
-      _searchCtrl.clear();
+      _clearSearch();
+      _quoteTimer?.cancel();
+      _quoteId = null;
+      _loadingOlder = _olderFailed = _awayFromBottom = false;
+      if (_scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
       widget.client.setActiveChat(widget.chat.id);
       _restoreDraft(widget.chat.id);
       _loadChatData();
@@ -152,18 +166,60 @@ class _ChatScreenState extends State<ChatScreen> {
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    if (pos.pixels >= pos.maxScrollExtent - 240) {
-      unawaited(widget.client.loadMoreHistory(widget.chat.id));
+    final away = pos.pixels > 160;
+    if (away != _awayFromBottom) setState(() => _awayFromBottom = away);
+    if (!_showSearch && _quoteId == null && !_olderFailed &&
+        pos.pixels > 0 && pos.pixels >= pos.maxScrollExtent - 240) {
+      unawaited(_loadOlder());
+    }
+  }
+
+  bool get _canLoadOlder =>
+      !widget.client.isDemoMode &&
+      widget.client.isSessionReady &&
+      widget.client.canLoadMoreHistory(widget.chat.id) &&
+      !_initialLoading;
+
+  Future<void> _loadOlder() async {
+    final id = widget.chat.id;
+    if (!_canLoadOlder || _loadingOlder || widget.client.isLoadingMoreHistory(id)) return;
+    setState(() {
+      _loadingOlder = true;
+      _olderFailed = false;
+    });
+    try {
+      final count = await widget.client.loadMoreHistory(id);
+      // The client also returns 0 on failure; an exhausted page is not an error.
+      if (mounted && widget.chat.id == id) {
+        _olderFailed = count <= 0 && widget.client.canLoadMoreHistory(id);
+      }
+    } catch (_) {
+      if (mounted && widget.chat.id == id) _olderFailed = true;
+    } finally {
+      if (mounted && widget.chat.id == id) setState(() => _loadingOlder = false);
     }
   }
 
   void _loadChatData() {
     final id = widget.chat.id;
+    final request = ++_historyRequest;
+    setState(() {
+      _initialLoading = true;
+      _initialFailed = false;
+    });
     widget.client.loadHistory(id).then<void>(
       (_) {
-        if (mounted) widget.client.resolveChatMembers(id);
+        if (!mounted || request != _historyRequest) return;
+        setState(() => _initialLoading = false);
+        widget.client.resolveChatMembers(id);
       },
-      onError: (Object _) {},
+      onError: (Object _) {
+        if (!mounted || request != _historyRequest) return;
+        setState(() {
+          _initialLoading = false;
+          _initialFailed = true;
+        });
+      },
     );
     widget.client.markChatRead(id);
   }
@@ -171,6 +227,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _persistCurrentDraft(widget.chat.id);
+    _quoteTimer?.cancel();
     _voiceTimer?.cancel();
     if (_isRecordingVoice) {
       unawaited(TalerNativeBridge.instance.cancelAudioRecord());
@@ -255,7 +312,10 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _scrollToBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollCtrl.hasClients) {
+      if (!mounted || !_scrollCtrl.hasClients) return;
+      if (widget.client.appPreferences.powerSavingMode || MediaQuery.disableAnimationsOf(context)) {
+        _scrollCtrl.jumpTo(0);
+      } else {
         _scrollCtrl.animateTo(0, duration: const Duration(milliseconds: 200), curve: TalerTheme.easeOutCurve);
       }
     });
@@ -534,20 +594,66 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  void _clearSearch() {
+    _showSearch = false;
+    _search = null;
+    _selectedHitId = null;
+    _searchCtrl.clear();
+    _searchFocus.unfocus();
+  }
+
   void _toggleSearch() {
-    setState(() {
-      _showSearch = !_showSearch;
-      if (!_showSearch) {
-        _query = '';
-        _searchCtrl.clear();
-        _searchFocus.unfocus();
-        FocusManager.instance.primaryFocus?.unfocus();
-      }
-    });
+    if (_showSearch) {
+      setState(_clearSearch);
+      if (!_mobile) _inputFocus.requestFocus();
+    } else {
+      _openSearch();
+    }
   }
 
   void _openSearch() {
-    if (!_showSearch) _toggleSearch();
+    if (_selectionMode || _isRecordingVoice) return;
+    if (_showSearch) {
+      _searchFocus.requestFocus();
+      _searchCtrl.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _searchCtrl.text.length,
+      );
+    } else {
+      setState(() {
+        _quoteId = null;
+        _showSearch = true;
+      });
+    }
+  }
+
+  void _changeQuery(String value) {
+    final query = value.trim();
+    final search = query.isEmpty ? null : ChatSearch(query);
+    setState(() {
+      _search = search;
+      _selectedHitId = search == null
+          ? null
+          : widget.client.messagesForChat(widget.chat.id).reversed
+              .where(search.matches).firstOrNull?.id;
+      _jumpRequest++;
+    });
+  }
+
+  void _openReply(String id) {
+    if (!widget.client.messagesForChat(widget.chat.id).any((m) => m.id == id)) {
+      _showErrorSnack('Исходного сообщения нет в загруженной истории');
+      return;
+    }
+    _quoteTimer?.cancel();
+    setState(() {
+      if (_showSearch) _clearSearch();
+      _quoteId = id;
+      _jumpRequest++;
+    });
+    _quoteTimer = Timer(const Duration(milliseconds: 1800), () {
+      if (mounted) setState(() => _quoteId = null);
+    });
   }
 
   Future<void> _showChatMenu(
@@ -908,8 +1014,26 @@ class _ChatScreenState extends State<ChatScreen> {
         final prefs = widget.client.appPreferences;
         final chat = widget.client.store.chats[widget.chat.id] ?? widget.chat;
         final all = widget.client.messagesForChat(widget.chat.id);
-        final q = _query.toLowerCase();
-        final messages = q.isEmpty ? all : all.where((m) => m.text.toLowerCase().contains(q)).toList();
+        final search = _search;
+        final hits = search == null
+            ? const <TalerMessage>[]
+            : all.reversed.where(search.matches).toList(growable: false);
+        final current = math.max(0, hits.indexWhere((m) => m.id == _selectedHitId));
+        final target = hits.isEmpty ? _quoteId : hits[current].id;
+        void move(int delta) {
+          if (hits.isEmpty) return;
+          setState(() {
+            _selectedHitId = hits[(current + delta) % hits.length].id;
+            _jumpRequest++;
+          });
+        }
+
+        final searchBar = _showSearch ? _searchBar(p, hits.length, current, move) : null;
+        final noResults = search != null && hits.isEmpty;
+        final atOldestHit = search != null && current == hits.length - 1;
+        final showStatus = all.isNotEmpty && !_selectionMode &&
+            (noResults || _initialFailed || _olderFailed || _loadingOlder ||
+                atOldestHit && _canLoadOlder);
         final canDock = !_mobile && MediaQuery.sizeOf(context).width >= 1100;
         final mediaPad = MediaQuery.paddingOf(context);
         final topInset = _mobile
@@ -933,7 +1057,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _header(p, chat, canDock, all),
-                  if (_showSearch) _searchBar(p),
+                  ?searchBar,
                 ],
               );
 
@@ -955,7 +1079,7 @@ class _ChatScreenState extends State<ChatScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           _mobileFloatingHeader(p, chat, canDock, all),
-                          if (_showSearch) _mobileFloatingSearchBar(p),
+                          ?searchBar,
                         ],
                       ),
               )
@@ -1026,12 +1150,32 @@ class _ChatScreenState extends State<ChatScreen> {
               child: _messageList(
                 p,
                 chat,
-                messages,
-                allMessages: all,
-                topInset: topInset,
+                all,
+                targetId: target,
+                topInset: topInset + (showStatus ? 56.0 : 0.0),
                 bottomInset: bottomInset,
               ),
             ),
+            if (showStatus)
+              Positioned(
+                top: topInset + 4,
+                left: 12,
+                right: 12,
+                child: Center(child: _historyStatus(p, noResults: noResults)),
+              ),
+            if (_awayFromBottom && all.isNotEmpty && !_selectionMode)
+              Positioned(
+                right: 14,
+                bottom: bottomInset + 8,
+                child: TalerIconButton(
+                  icon: TalerIcons.chevronDown,
+                  tooltip: 'К последним сообщениям',
+                  backgroundColor: p.surface,
+                  color: p.fg,
+                  size: 44,
+                  onPressed: _scrollToBottom,
+                ),
+              ),
             Positioned(
               top: 0,
               left: 0,
@@ -1050,10 +1194,25 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         );
 
-        final center = TelegramChatBackground(
-          baseColor: ChatTokens.chatBackground(p),
-          showPattern: prefs.showChatWallpaper && !prefs.powerSavingMode,
-          child: stack,
+        final center = CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyF, control: true): _openSearch,
+            const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openSearch,
+            if (_showSearch && !_selectionMode) ...{
+              const SingleActivator(LogicalKeyboardKey.escape): _toggleSearch,
+              const SingleActivator(LogicalKeyboardKey.f3): () => move(1),
+              const SingleActivator(LogicalKeyboardKey.f3, shift: true): () => move(-1),
+            },
+          },
+          child: Focus(
+            autofocus: !_mobile,
+            skipTraversal: true,
+            child: TelegramChatBackground(
+              baseColor: ChatTokens.chatBackground(p),
+              showPattern: prefs.showChatWallpaper && !prefs.powerSavingMode,
+              child: stack,
+            ),
+          ),
         );
         final hasInlineState = _selectionMode ||
             _isRecordingVoice ||
@@ -1281,56 +1440,6 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _mobileFloatingSearchBar(TalerPalette p) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: _glassPill(
-        p,
-        child: SizedBox(
-          height: 42,
-          child: Padding(
-            padding: const EdgeInsets.only(left: 14, right: 4),
-            child: Row(
-              children: [
-                TalerIcon(TalerIcons.search, size: 17, color: p.fg3),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _searchCtrl,
-                    focusNode: _searchFocus,
-                    autofocus: true,
-                    textInputAction: TextInputAction.search,
-                    onChanged: (v) => setState(() => _query = v.trim()),
-                    onSubmitted: (_) => _searchFocus.unfocus(),
-                    style: TextStyle(fontSize: 14, color: p.fg),
-                    decoration: InputDecoration(
-                      hintText: 'Поиск по переписке',
-                      hintStyle: TextStyle(fontSize: 14, color: p.fg3),
-                      isDense: true,
-                      filled: false,
-                      contentPadding: EdgeInsets.zero,
-                      border: InputBorder.none,
-                      enabledBorder: InputBorder.none,
-                      focusedBorder: InputBorder.none,
-                    ),
-                  ),
-                ),
-                TalerIconButton(
-                  icon: TalerIcons.close,
-                  tooltip: 'Закрыть поиск',
-                  size: 34,
-                  iconSize: 16,
-                  color: p.fg3,
-                  onPressed: _toggleSearch,
-                ),
-              ],
-            ),
-          ),
         ),
       ),
     );
@@ -1597,26 +1706,27 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  Widget _searchBar(TalerPalette p) {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
-      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
-      child: Container(
-        height: 36,
-        padding: const EdgeInsets.only(left: 12),
-        decoration: BoxDecoration(color: p.bg3, borderRadius: BorderRadius.circular(10)),
+  Widget _searchBar(TalerPalette p, int count, int current, ValueChanged<int> move) {
+    final size = _mobile ? 42.0 : 36.0;
+    final field = SizedBox(
+      height: size,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 12, right: 2),
         child: Row(
           children: [
-            TalerIcon(TalerIcons.search, size: 16, color: p.fg3),
-            const SizedBox(width: 8),
+            if (_search == null) ...[
+              TalerIcon(TalerIcons.search, size: 16, color: p.fg3),
+              const SizedBox(width: 8),
+            ],
             Expanded(
               child: TextField(
                 controller: _searchCtrl,
                 focusNode: _searchFocus,
                 autofocus: true,
                 textInputAction: TextInputAction.search,
-                onChanged: (v) => setState(() => _query = v.trim()),
-                onSubmitted: (_) => _searchFocus.unfocus(),
+                onChanged: _changeQuery,
+                onEditingComplete: () {},
+                onSubmitted: (_) => _mobile ? _searchFocus.unfocus() : move(1),
                 style: TextStyle(fontSize: 14, color: p.fg),
                 decoration: InputDecoration(
                   hintText: 'Поиск по переписке',
@@ -1630,7 +1740,106 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ),
             ),
-            TalerIconButton(icon: TalerIcons.close, tooltip: 'Закрыть поиск', size: 32, iconSize: 15, color: p.fg3, onPressed: _toggleSearch),
+            if (_search != null)
+              Semantics(
+                liveRegion: true,
+                label: count == 0 ? 'Нет совпадений' : 'Сообщение ${current + 1} из $count',
+                excludeSemantics: true,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 76),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      count == 0 ? '0' : '${current + 1}/$count',
+                      style: TalerTheme.tabularStyle(size: 12, color: p.fg2),
+                    ),
+                  ),
+                ),
+              ),
+            if (count > 0) ...[
+              TalerIconButton(
+                icon: TalerIcons.chevronUp,
+                tooltip: 'К более раннему совпадению',
+                size: size,
+                color: p.accent,
+                onPressed: () => move(1),
+              ),
+              TalerIconButton(
+                icon: TalerIcons.chevronDown,
+                tooltip: 'К более позднему совпадению',
+                size: size,
+                color: p.accent,
+                onPressed: () => move(-1),
+              ),
+            ],
+            TalerIconButton(
+              icon: TalerIcons.close,
+              tooltip: 'Закрыть поиск',
+              size: size,
+              iconSize: 16,
+              color: p.fg2,
+              onPressed: _toggleSearch,
+            ),
+          ],
+        ),
+      ),
+    );
+    if (_mobile) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+        child: _glassPill(p, child: field),
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: p.line))),
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: p.bg3, borderRadius: BorderRadius.circular(10)),
+        child: field,
+      ),
+    );
+  }
+
+  Widget _historyStatus(TalerPalette p, {required bool noResults, bool empty = false}) {
+    final loading = _initialLoading || _loadingOlder;
+    final offline = !widget.client.isSessionReady;
+    String? statusLabel() {
+      if (loading) return 'Загрузка сообщений…';
+      if (offline && (empty || _initialFailed || _olderFailed)) return 'Нет подключения к сети';
+      if (_initialFailed) return 'Не удалось загрузить историю';
+      if (_olderFailed) return 'История не обновилась';
+      if (noResults) return 'В загруженных сообщениях ничего не найдено';
+      if (empty) return 'Сообщений пока нет';
+      return null;
+    }
+
+    final label = statusLabel();
+    final showAction = !loading && !offline && (_initialFailed || !empty && _canLoadOlder);
+    return Material(
+      color: p.surface,
+      borderRadius: BorderRadius.circular(18),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        child: Wrap(
+          alignment: WrapAlignment.center,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          children: [
+            if (loading)
+              SizedBox.square(
+                dimension: 14,
+                child: CircularProgressIndicator(strokeWidth: 2, color: p.accent),
+              ),
+            if (label != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 5),
+                child: Text(label, textAlign: TextAlign.center, style: TextStyle(color: p.fg2, fontSize: 13)),
+              ),
+            if (showAction)
+              TextButton(
+                onPressed: _initialFailed ? _loadChatData : _loadOlder,
+                child: Text(_initialFailed || _olderFailed ? 'Повторить' : 'Загрузить более ранние'),
+              ),
           ],
         ),
       ),
@@ -1657,29 +1866,30 @@ class _ChatScreenState extends State<ChatScreen> {
     TalerPalette p,
     TalerChat chat,
     List<TalerMessage> messages, {
-    required List<TalerMessage> allMessages,
+    required String? targetId,
     required double topInset,
     required double bottomInset,
   }) {
     if (messages.isEmpty) {
       return Padding(
         padding: EdgeInsets.only(top: topInset, bottom: bottomInset),
-        child: Center(child: ChatDayChip(label: _query.isEmpty ? 'Сообщений пока нет' : 'Ничего не найдено')),
+        child: Center(child: _historyStatus(p, noResults: false, empty: true)),
       );
     }
     final myId = widget.client.currentUser?.id ?? 1;
     final prefs = widget.client.appPreferences;
     final entries = _entries(messages);
+    final target = targetId == null ? -1 : entries.indexWhere((e) => e.message?.id == targetId);
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
         final side = _mobile ? 12.0 : math.max(20.0, (width - 760) / 2);
         final content = width - side * 2;
         final maxBubble = content * (_mobile ? 0.82 : 0.68);
-        return ListView.builder(
+        return MessageTimeline(
           controller: _scrollCtrl,
-          reverse: true,
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          targetIndex: target < 0 ? null : entries.length - 1 - target,
+          jumpRequest: _jumpRequest,
           padding: EdgeInsets.fromLTRB(side, topInset + 10, side, bottomInset + 10),
           itemCount: entries.length,
           itemBuilder: (context, index) {
@@ -1694,8 +1904,10 @@ class _ChatScreenState extends State<ChatScreen> {
               120.0,
               group && !isMine ? maxBubble - 44 : maxBubble,
             );
-            return MessageRow(
-              key: ValueKey(m.id),
+            final replyId = m.replyTo?.messageId;
+            final row = MessageRow(
+              search: _search,
+              onOpenReply: replyId == null || replyId.isEmpty ? null : () => _openReply(replyId),
               message: m,
               isMine: isMine,
               firstInRun: e.first,
@@ -1727,7 +1939,7 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               onShowHistory: m.isEdited ? () => _showEditHistory(m) : null,
               onRetry: m.status == 'error' ? () => _retryMessage(m) : null,
-              onOpenPhoto: (photo) => _openPhotoViewer(allMessages, chat.id, m, photo),
+              onOpenPhoto: (photo) => _openPhotoViewer(messages, chat.id, m, photo),
               onOpenVideo: (video) => unawaited(_openVideoPlayer(chat.id, m, video)),
               onOpenFile: (file) => unawaited(_downloadAndOpenFile(chat.id, m, file)),
               fileProgressOf: (file) => widget.client.downloadProgressFor(
@@ -1737,6 +1949,15 @@ class _ChatScreenState extends State<ChatScreen> {
                   widget.client.resolveAudioPlaySource(chat.id, m, audio),
               onOpenLink: (url) => unawaited(_openLinkUrl(url)),
               onToggleReaction: (emoji) => _toggleReaction(m, emoji),
+            );
+            final highlighted = !_selectionMode && m.id == targetId;
+            return DecoratedBox(
+              key: ValueKey(m.id),
+              decoration: BoxDecoration(
+                color: highlighted ? p.accentMuted : Colors.transparent,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: row,
             );
           },
         );
