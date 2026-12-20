@@ -88,7 +88,16 @@ class TalerClient extends ChangeNotifier {
   int _loggedInSessionEpoch = -1;
   int _cidSeed = 0;
   int? _activeChatId;
+  int? _subscribedChatId;
   bool _appInForeground = true;
+  Timer? _presenceTimer;
+  final Map<int, int> _contactFetchedAt = {};
+
+  /// Как часто опрашивать статусы «в сети» у собеседников из списка чатов.
+  static const Duration presencePollInterval = Duration(seconds: 45);
+
+  /// Не чаще этого перезапрашивать профиль (имя/аватарку) одного человека.
+  static const Duration contactRefreshInterval = Duration(minutes: 10);
   Future<void>? _loginInFlight;
   String? _lastOtpPhone;
   String? _lastTempToken;
@@ -131,6 +140,9 @@ class TalerClient extends ChangeNotifier {
       _connectionState = s;
       if (s == TalerConnectionState.disconnected) {
         _loggedInSessionEpoch = -1;
+        // Подписки живут только в рамках сокета: после реконнекта их надо
+        // оформить заново.
+        _subscribedChatId = null;
       }
       notifyListeners();
     });
@@ -160,10 +172,15 @@ class TalerClient extends ChangeNotifier {
       '$messageId:${attach.fileId ?? attach.videoId ?? attach.audioId ?? attach.url ?? attach.fileName ?? attach.type}';
 
   void setAppForeground(bool value) {
+    final wasForeground = _appInForeground;
     _appInForeground = value;
     final activeId = _activeChatId;
     if (value && activeId != null) {
       unawaited(TalerNativeBridge.instance.cancelChatNotification(activeId));
+    }
+    if (value && !wasForeground) {
+      // После возврата из фона статусы могли сильно устареть.
+      unawaited(_pollPresence());
     }
   }
 
@@ -171,7 +188,58 @@ class TalerClient extends ChangeNotifier {
     _activeChatId = chatId;
     if (chatId != null) {
       unawaited(TalerNativeBridge.instance.cancelChatNotification(chatId));
+      unawaited(_syncChatSubscription());
+      unawaited(_refreshChatPeer(chatId));
     }
+  }
+
+  /// Подписка на живые события открытого чата (`Opcode.chatSubscribe`):
+  /// без неё сервер MAX не присылает смену статуса «в сети» собеседника.
+  Future<void> _syncChatSubscription() async {
+    if (_isDemoMode || !isSessionReady) return;
+    // В Ghost Mode не светим серверу, какой чат открыт: статусы всё равно
+    // обновляются периодическим опросом (`refreshPresence`).
+    final target = privacySettings.ghostModeOnline ? null : _activeChatId;
+    final previous = _subscribedChatId;
+    if (previous == target) return;
+    _subscribedChatId = target;
+    if (previous != null) {
+      unawaited(
+        session
+            .request(
+              Opcode.chatSubscribe,
+              {'chatId': previous, 'subscribe': false},
+              throwOnError: false,
+            )
+            .then<void>((_) {}, onError: (Object _) {}),
+      );
+    }
+    if (target != null) {
+      try {
+        await session.request(
+          Opcode.chatSubscribe,
+          {'chatId': target, 'subscribe': true},
+          throwOnError: false,
+        );
+      } catch (_) {
+        if (_subscribedChatId == target) _subscribedChatId = null;
+      }
+    }
+  }
+
+  /// При открытии диалога: свежий профиль собеседника (имя, аватарка)
+  /// и его актуальный статус «в сети».
+  Future<void> _refreshChatPeer(int chatId) async {
+    if (_isDemoMode || !isSessionReady) return;
+    final chat = store.chats[chatId];
+    final peer = chat?.peerId;
+    if (chat == null || !chat.isDialog || peer == null || peer == store.accountId) {
+      return;
+    }
+    await Future.wait<void>([
+      resolveContacts([peer], force: true),
+      refreshPresence([peer]),
+    ]);
   }
 
   /// Сохраняет черновик локально и синхронизирует с сервером (`Opcode.draftSave` / `Opcode.draftDiscard`).
@@ -247,6 +315,7 @@ class TalerClient extends ChangeNotifier {
   void clearActiveChat(int chatId) {
     if (_activeChatId == chatId) {
       _activeChatId = null;
+      unawaited(_syncChatSubscription());
     }
   }
 
@@ -262,6 +331,82 @@ class TalerClient extends ChangeNotifier {
       unawaited(
         _ensureLoggedInWithToken(token).catchError((_) {}),
       );
+    } else {
+      unawaited(_pollPresence());
+    }
+  }
+
+  // ── Статусы «в сети» ──────────────────────────────────────────────────────
+
+  void _startPresencePolling() {
+    if (_isDemoMode) return;
+    if (Platform.environment['FLUTTER_TEST'] == 'true') return;
+    _presenceTimer?.cancel();
+    _presenceTimer = Timer.periodic(presencePollInterval, (_) {
+      unawaited(_pollPresence());
+    });
+  }
+
+  void _stopPresencePolling() {
+    _presenceTimer?.cancel();
+    _presenceTimer = null;
+  }
+
+  /// Собеседники, чьи статусы видны на экране: открытый диалог и верх списка.
+  List<int> _presenceTargets({int limit = 60}) {
+    final myId = store.accountId ?? currentUser?.id;
+    final ids = <int>[];
+    void add(int? id) {
+      if (id == null || id <= 0 || id == myId || ids.contains(id)) return;
+      ids.add(id);
+    }
+
+    final active = _activeChatId;
+    if (active != null) add(store.chats[active]?.peerId);
+    for (final chat in chats) {
+      if (ids.length >= limit) break;
+      if (chat.isDialog) add(chat.peerId);
+    }
+    return ids;
+  }
+
+  Future<void> _pollPresence() async {
+    if (_isDemoMode || !_isAuthenticated || !_appInForeground) return;
+    if (!isSessionReady) return;
+    final targets = _presenceTargets();
+    if (targets.isEmpty) return;
+    await refreshPresence(targets);
+    // «был(а) 5 минут назад» должно тикать, даже если статусы не менялись.
+    notifyListeners();
+  }
+
+  /// Запрашивает актуальные статусы присутствия (`Opcode.contactPresence`).
+  Future<void> refreshPresence(Iterable<int> userIds) async {
+    if (_isDemoMode || !isSessionReady) return;
+    final ids = userIds.where((id) => id > 0).toSet().toList();
+    if (ids.isEmpty) return;
+    for (var i = 0; i < ids.length; i += 100) {
+      final end = i + 100 < ids.length ? i + 100 : ids.length;
+      try {
+        final packet = await session.request(
+          Opcode.contactPresence,
+          <String, dynamic>{'contactIds': ids.sublist(i, end)},
+          throwOnError: false,
+        );
+        final data = packet.payloadAsMap;
+        if (data == null) continue;
+        final presence = data['presence'];
+        if (presence is Map) {
+          await _applyPresencePush(presence);
+        } else if (presence is List) {
+          final mapped = <dynamic, dynamic>{};
+          for (final item in presence.whereType<Map>()) {
+            final uid = item['id'] ?? item['userId'] ?? item['contactId'];
+            if (uid != null) mapped[uid] = item;
+          }
+          if (mapped.isNotEmpty) await _applyPresencePush(mapped);
+        }
+      } catch (_) {}
     }
   }
 
@@ -340,15 +485,26 @@ class TalerClient extends ChangeNotifier {
 
   final Set<int> _resolvingContacts = <int>{};
 
-  /// Подтягивает имена и аватарки людей, которых нет в контактах
-  /// (Opcode.contactInfo), и переименовывает «Диалог #id» в настоящие имена.
-  Future<void> resolveContacts(Iterable<int> ids) async {
+  /// Подтягивает имена и аватарки людей (Opcode.contactInfo) и переименовывает
+  /// «Диалог #id» в настоящие имена.
+  ///
+  /// По умолчанию запрашивает только неизвестных людей. С [force] обновляет и
+  /// уже закэшированных (не чаще [contactRefreshInterval] на человека), чтобы
+  /// подхватить новую аватарку или имя, которые человек сменил.
+  Future<void> resolveContacts(Iterable<int> ids, {bool force = false}) async {
     if (_isDemoMode || !isSessionReady) return;
-    final missing = ids
-        .where((id) => id > 0 && store.contacts[id] == null && !_resolvingContacts.contains(id))
-        .toSet()
-        .toList();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final missing = ids.where((id) {
+      if (id <= 0 || _resolvingContacts.contains(id)) return false;
+      if (store.contacts[id] == null) return true;
+      if (!force) return false;
+      final last = _contactFetchedAt[id] ?? 0;
+      return now - last >= contactRefreshInterval.inMilliseconds;
+    }).toSet().toList();
     if (missing.isEmpty) return;
+    for (final id in missing) {
+      _contactFetchedAt[id] = now;
+    }
     _resolvingContacts.addAll(missing);
     final resolved = <TalerContact>[];
     try {
@@ -371,10 +527,173 @@ class TalerClient extends ChangeNotifier {
       _resolvingContacts.removeAll(missing);
     }
     if (resolved.isEmpty) return;
-    await store.saveContacts(resolved);
+    await _mergeContacts(resolved);
     await _reconcileDialogTitles();
     TalerMediaCache.instance.prefetchUrls(resolved.take(25).map((c) => c.avatarUrl));
     notifyListeners();
+  }
+
+  /// Сохраняет свежие профили контактов, не теряя их статус «в сети», и
+  /// переносит новую аватарку и имя в соответствующие диалоги.
+  ///
+  /// Если у пришедшего профиля нет данных присутствия, остаются старые: иначе
+  /// любое обновление имени или фото сбрасывало бы «в сети» до «был(а) недавно».
+  Future<void> _mergeContacts(Iterable<TalerContact> fresh) async {
+    final myId = store.accountId ?? currentUser?.id;
+    final merged = <TalerContact>[];
+    final chatUpdates = <int, TalerChat>{};
+    for (final incoming in fresh) {
+      if (incoming.id == 0) continue;
+      final old = store.contacts[incoming.id];
+      final hasPresence = incoming.isOnline || incoming.lastSeen != null;
+      final contact = (old != null && !hasPresence)
+          ? TalerContact(
+              id: incoming.id,
+              firstName: incoming.firstName,
+              lastName: incoming.lastName,
+              phone: incoming.phone ?? old.phone,
+              avatarUrl: incoming.avatarUrl,
+              isOnline: old.isOnline,
+              lastSeen: old.lastSeen,
+              isOfficial: incoming.isOfficial || old.isOfficial,
+            )
+          : incoming;
+      merged.add(contact);
+
+      if (contact.id == myId) continue;
+      for (final chat in store.chats.values) {
+        if (!chat.isDialog || chat.peerId != contact.id) continue;
+        var next = chatUpdates[chat.id] ?? chat;
+        if (contact.avatarUrl != null && contact.avatarUrl != next.avatarUrl) {
+          next = next.copyWith(avatarUrl: contact.avatarUrl);
+        } else if (contact.avatarUrl == null &&
+            old?.avatarUrl != null &&
+            next.avatarUrl == old!.avatarUrl) {
+          // Человек удалил фото — показываем инициалы, а не старую картинку.
+          next = next.copyWith(clearAvatar: true);
+        }
+        final name = contact.displayName;
+        final placeholder =
+            next.title.trim().isEmpty || next.title.startsWith('Диалог #');
+        final followsOldName = old != null && next.title == old.displayName;
+        if (!name.startsWith('ID ') &&
+            name != next.title &&
+            (placeholder || followsOldName)) {
+          next = next.copyWith(title: name);
+        }
+        if (hasPresence) {
+          next = next.copyWith(isOnline: contact.isOnline, lastSeen: contact.lastSeen);
+        }
+        if (!identical(next, chat)) chatUpdates[chat.id] = next;
+      }
+    }
+    if (merged.isNotEmpty) await store.saveContacts(merged);
+    if (chatUpdates.isNotEmpty) await store.saveChats(chatUpdates.values);
+  }
+
+  // ── Новый чат ─────────────────────────────────────────────────────────────
+
+  /// Люди, которым можно написать: контакты без себя, сначала те, кто в сети,
+  /// затем недавно заходившие, затем по имени.
+  List<TalerContact> get contactsForNewChat {
+    final myId = store.accountId ?? currentUser?.id;
+    final list = store.contacts.values
+        .where((c) => c.id != 0 && c.id != myId && !c.displayName.startsWith('ID '))
+        .toList()
+      ..sort((a, b) {
+        if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
+        final seen = (b.lastSeen ?? 0).compareTo(a.lastSeen ?? 0);
+        if (seen != 0) return seen;
+        return a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
+      });
+    return list;
+  }
+
+  /// Ищет пользователя MAX по номеру телефона (`Opcode.contactInfoByPhone`).
+  Future<TalerContact?> findContactByPhone(String phone) async {
+    final digits = phone.replaceAll(RegExp(r'\D'), '');
+    if (digits.length < 10) return null;
+    var normalized = digits;
+    if (normalized.length == 11 && normalized.startsWith('8')) {
+      normalized = '7${normalized.substring(1)}';
+    } else if (normalized.length == 10) {
+      normalized = '7$normalized';
+    }
+
+    final asNumber = int.tryParse(normalized);
+    final local = store.contacts.values
+        .where((c) => c.phone != null && c.phone == asNumber)
+        .firstOrNull;
+    if (_isDemoMode) return local;
+
+    await ensureReady();
+    final packet = await session.request(
+      Opcode.contactInfoByPhone,
+      <String, dynamic>{'phone': '+$normalized'},
+      throwOnError: false,
+    );
+    final data = packet.payloadAsMap;
+    Map<dynamic, dynamic>? raw;
+    if (data?['contact'] is Map) {
+      raw = data!['contact'] as Map;
+    } else if (data?['contacts'] is List) {
+      raw = (data!['contacts'] as List).whereType<Map<dynamic, dynamic>>().firstOrNull;
+    } else if (data?['id'] is num) {
+      raw = data;
+    }
+    if (raw == null) return local;
+    final contact = TalerContact.fromServerMap(raw);
+    if (contact.id == 0) return local;
+    _contactFetchedAt[contact.id] = DateTime.now().millisecondsSinceEpoch;
+    await _mergeContacts([contact]);
+    unawaited(refreshPresence([contact.id]));
+    notifyListeners();
+    return store.contacts[contact.id] ?? contact;
+  }
+
+  /// Открывает (или заводит локально) личный диалог с [contact].
+  ///
+  /// Id диалога в MAX детерминирован: `myId XOR peerId`, поэтому переписку
+  /// можно начать, даже если её ещё нет в списке чатов.
+  Future<TalerChat> openDialogWith(TalerContact contact) async {
+    final existing = store.chats.values
+        .where((c) => c.isDialog && c.peerId == contact.id)
+        .firstOrNull;
+    if (existing != null) return existing;
+
+    final myId = store.accountId ?? currentUser?.id ?? 0;
+    final chatId = myId != 0 ? (myId ^ contact.id) : contact.id;
+    final byId = store.chats[chatId];
+    if (byId != null) return byId;
+
+    final chat = TalerChat(
+      id: chatId,
+      type: 'DIALOG',
+      title: contact.displayName,
+      avatarUrl: contact.avatarUrl,
+      peerId: contact.id,
+      isOnline: contact.isOnline,
+      lastSeen: contact.lastSeen,
+      isOfficial: contact.isOfficial,
+    );
+    await store.saveChats([chat]);
+    notifyListeners();
+    if (!_isDemoMode) {
+      // Если диалог уже существует на сервере — подтянем его настоящие данные.
+      unawaited(_resolveUnknownChats([chatId]));
+    }
+    return chat;
+  }
+
+  /// Аватарка для строки чата: у диалога — актуальное фото собеседника.
+  String? avatarUrlForChat(TalerChat chat) {
+    final peerId = chat.peerId;
+    if (chat.isDialog && peerId != null) {
+      final myId = store.accountId ?? currentUser?.id;
+      if (peerId == myId) return currentUser?.avatarUrl ?? chat.avatarUrl;
+      return store.contacts[peerId]?.avatarUrl ?? chat.avatarUrl;
+    }
+    return chat.avatarUrl;
   }
 
   Future<void> _reconcileDialogTitles() async {
@@ -385,10 +704,12 @@ class TalerClient extends ChangeNotifier {
       final peer = chat.peerId;
       final placeholder = chat.title.trim().isEmpty || chat.title.startsWith('Диалог #');
       if (peer != null && myId != null && peer == myId) {
-        if (placeholder || (chat.avatarUrl == null && currentUser?.avatarUrl != null)) {
+        final myAvatar = currentUser?.avatarUrl;
+        final staleAvatar = myAvatar != null && chat.avatarUrl != myAvatar;
+        if (placeholder || staleAvatar) {
           updated.add(chat.copyWith(
             title: placeholder ? 'Избранное' : null,
-            avatarUrl: chat.avatarUrl ?? currentUser?.avatarUrl,
+            avatarUrl: myAvatar,
           ));
         }
         continue;
@@ -396,11 +717,13 @@ class TalerClient extends ChangeNotifier {
       if (peer == null) continue;
       final contact = store.contacts[peer];
       if (contact == null) continue;
-      final needsAvatar = chat.avatarUrl == null && contact.avatarUrl != null;
-      if ((placeholder && !contact.displayName.startsWith('ID ')) || needsAvatar) {
+      // Аватарка контакта всегда главнее: человек мог сменить фото.
+      final staleAvatar =
+          contact.avatarUrl != null && chat.avatarUrl != contact.avatarUrl;
+      if ((placeholder && !contact.displayName.startsWith('ID ')) || staleAvatar) {
         updated.add(chat.copyWith(
           title: placeholder ? contact.displayName : null,
-          avatarUrl: chat.avatarUrl ?? contact.avatarUrl,
+          avatarUrl: contact.avatarUrl,
         ));
       }
     }
@@ -417,13 +740,17 @@ class TalerClient extends ChangeNotifier {
     unawaited(_reconcileDialogTitles());
     final myId = store.accountId;
     final missingContactIds = <int>{};
+    final namelessContactIds = <int>{};
     final unknownChatIds = <int>[];
     for (final c in store.chats.values) {
       if (c.isDialog && c.peerId != null && c.peerId != myId) {
         final contact = store.contacts[c.peerId!];
         final isPlaceholder = c.title.isEmpty || c.title.startsWith('Диалог #');
-        if (contact == null || (isPlaceholder && contact.displayName.startsWith('ID '))) {
+        if (contact == null) {
           missingContactIds.add(c.peerId!);
+        } else if (isPlaceholder && contact.displayName.startsWith('ID ')) {
+          // Контакт известен только по id — без force его бы никогда не перезапросили.
+          namelessContactIds.add(c.peerId!);
         }
       } else if (c.title.isEmpty || c.title.startsWith('Диалог #') || c.title.startsWith('Чат #')) {
         unknownChatIds.add(c.id);
@@ -432,10 +759,13 @@ class TalerClient extends ChangeNotifier {
     if (missingContactIds.isNotEmpty) {
       unawaited(resolveContacts(missingContactIds));
     }
+    if (namelessContactIds.isNotEmpty) {
+      unawaited(resolveContacts(namelessContactIds, force: true));
+    }
     if (unknownChatIds.isNotEmpty) {
       unawaited(_resolveUnknownChats(unknownChatIds));
     }
-    TalerMediaCache.instance.prefetchUrls(chats.take(25).map((c) => c.avatarUrl));
+    TalerMediaCache.instance.prefetchUrls(chats.take(25).map(avatarUrlForChat));
   }
 
   Future<void> _resolveUnknownChats(List<int> chatIds) async {
@@ -823,17 +1153,18 @@ class TalerClient extends ChangeNotifier {
     for (final entry in presenceMap.entries) {
       final uid = int.tryParse(entry.key.toString());
       if (uid != null && entry.value is Map) {
-        final p = entry.value as Map;
-        final online = (p['status'] as num?)?.toInt() == 1;
-        final seen = normalizeEpochMs((p['seen'] as num?)?.toInt());
+        final pres = parsePresence(entry.value as Map);
         final existing = contactsMap[uid];
         if (existing != null) {
-          contactsMap[uid] = existing.copyWith(isOnline: online, lastSeen: seen);
+          contactsMap[uid] = existing.copyWith(
+            isOnline: pres.online,
+            lastSeen: pres.seenMs,
+          );
         }
       }
     }
     if (contactsMap.isNotEmpty) {
-      await store.saveContacts(contactsMap.values);
+      await _mergeContacts(contactsMap.values);
     }
 
     // Конфиг папок и мута
@@ -862,6 +1193,25 @@ class TalerClient extends ChangeNotifier {
     }
 
     notifyListeners();
+
+    // Живые статусы и свежие аватарки собеседников.
+    unawaited(_syncChatSubscription());
+    _startPresencePolling();
+    unawaited(_afterLoginRefresh());
+  }
+
+  /// После входа: перечитываем профили собеседников (имя/фото могли смениться,
+  /// пока клиент был закрыт) и запрашиваем их статусы.
+  Future<void> _afterLoginRefresh() async {
+    final myId = store.accountId ?? currentUser?.id;
+    final peers = <int>{
+      for (final c in store.chats.values)
+        if (c.isDialog && c.peerId != null && c.peerId != myId) c.peerId!,
+    };
+    try {
+      await resolveContacts(peers, force: true);
+      await _pollPresence();
+    } catch (_) {}
   }
 
   Future<void> _ingestServerChats(
@@ -907,12 +1257,15 @@ class TalerClient extends ChangeNotifier {
     final id = (map['id'] as num?)?.toInt();
     if (id == null) return null;
 
+    final existing = store.chats[id];
     final type = map['type']?.toString().toUpperCase() ?? 'DIALOG';
     String title = (map['title'] as String?)?.trim() ?? '';
-    String? avatarUrl = map['baseIconUrl'] as String?;
+    final rawIcon = (map['baseIconUrl'] as String?)?.trim();
+    String? avatarUrl = rawIcon == null || rawIcon.isEmpty ? null : rawIcon;
     int? peerId;
-    bool isOnline = false;
-    int? lastSeen;
+    // Если в пакете нет данных присутствия, не сбрасываем известный статус.
+    bool isOnline = existing?.isOnline ?? false;
+    int? lastSeen = existing?.lastSeen;
     bool isOfficial = false;
     bool sawSelfParticipant = false;
 
@@ -946,17 +1299,26 @@ class TalerClient extends ChangeNotifier {
         if (contact != null) {
           if (title.isEmpty) title = contact.displayName;
           avatarUrl ??= contact.avatarUrl;
-          isOnline = contact.isOnline;
-          lastSeen = contact.lastSeen;
+          if (contact.isOnline || contact.lastSeen != null) {
+            isOnline = contact.isOnline;
+            lastSeen = contact.lastSeen ?? lastSeen;
+          }
           isOfficial = contact.isOfficial;
         }
         final pres = presenceMap[peerId] ?? presenceMap['$peerId'];
         if (pres is Map) {
-          isOnline = (pres['status'] as num?)?.toInt() == 1;
-          lastSeen = normalizeEpochMs((pres['seen'] as num?)?.toInt()) ?? lastSeen;
+          final parsed = parsePresence(pres);
+          isOnline = parsed.online;
+          lastSeen = parsed.seenMs ?? lastSeen;
         }
+      } else if (peerId == accountId) {
+        avatarUrl ??= store.profile?.avatarUrl;
+      }
+      if (title.isEmpty && existing != null && existing.title.isNotEmpty) {
+        title = existing.title;
       }
     }
+    avatarUrl ??= existing?.avatarUrl;
 
     if (title.isEmpty) {
       title = type == 'DIALOG' ? 'Диалог #$id' : 'Чат #$id';
@@ -980,8 +1342,10 @@ class TalerClient extends ChangeNotifier {
     }
 
     final cfg = chatsConfig[id] ?? chatsConfig['$id'];
-    var favIndex = 0;
-    var isMuted = false;
+    // Пуши (notifChat, история, удаление) приходят без конфига папок и мута —
+    // раньше это молча открепляло чат и снимало mute после открытия истории.
+    var favIndex = chatsConfig.isEmpty ? (existing?.favIndex ?? 0) : 0;
+    var isMuted = chatsConfig.isEmpty ? (existing?.isMuted ?? false) : false;
     if (cfg is Map) {
       favIndex = (cfg['favIndex'] as num?)?.toInt() ?? 0;
       final dnd = (cfg['dontDisturbUntil'] as num?)?.toInt() ?? 0;
@@ -992,8 +1356,8 @@ class TalerClient extends ChangeNotifier {
     if (options is List && options.any((e) => e.toString() == 'OFFICIAL')) {
       isOfficial = true;
     }
+    if (existing?.isOfficial ?? false) isOfficial = true;
 
-    final existing = store.chats[id];
     int? peerReadMark = existing?.peerReadMark;
     if (participants is Map) {
       for (final entry in participants.entries) {
@@ -1019,14 +1383,18 @@ class TalerClient extends ChangeNotifier {
       lastMessageDeletedByPeer: existing?.lastMessageDeletedByPeer ?? false,
       unreadCount: (map['newMessages'] as num?)?.toInt() ??
           (map['unread'] as num?)?.toInt() ??
+          existing?.unreadCount ??
           0,
       isOnline: isOnline,
       lastSeen: lastSeen,
       favIndex: favIndex,
       isMuted: isMuted,
       participantsCount: (map['participantsCount'] as num?)?.toInt() ??
-          (participants is Map ? participants.length : 2),
+          (participants is Map ? participants.length : null) ??
+          existing?.participantsCount ??
+          2,
       isOfficial: isOfficial,
+      typingLabel: existing?.typingLabel,
       peerReadMark: peerReadMark,
     );
   }
@@ -1340,7 +1708,15 @@ class TalerClient extends ChangeNotifier {
     if (chat == null || chat.unreadCount == 0) return;
 
     final msgs = store.getMessages(chatId);
-    final lastMsg = msgs.isNotEmpty ? msgs.last : null;
+    // Последнее сообщение с серверным id: временные `temp_…` (ещё отправляются)
+    // раньше блокировали отметку о прочтении целиком.
+    TalerMessage? lastMsg;
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      if (int.tryParse(msgs[i].id) != null) {
+        lastMsg = msgs[i];
+        break;
+      }
+    }
     final msgIdNum = int.tryParse(lastMsg?.id ?? '');
     final markTime = lastMsg?.time ?? DateTime.now().millisecondsSinceEpoch;
 
@@ -1799,6 +2175,8 @@ class TalerClient extends ChangeNotifier {
           'chatId': chatId,
           'message': {
             'cid': cid,
+            if (caption != null && caption.trim().isNotEmpty)
+              'text': caption.trim(),
             'elements': const <dynamic>[],
             'attaches': [
               {
@@ -2863,23 +3241,45 @@ class TalerClient extends ChangeNotifier {
         final chatMap = data['chat'];
         if (chatMap is Map) {
           final accountId = currentUser?.id ?? store.accountId ?? 0;
-          final parsed = _parseServerChat(chatMap, accountId: accountId);
-          if (parsed != null) {
-            unawaited(() async {
-              await store.saveChats([parsed]);
-              _resolveDialogPeers();
-              notifyListeners();
-            }());
-          }
+          // Через ingest, чтобы статус REMOVED/LEFT убирал чат из списка.
+          unawaited(() async {
+            await _ingestServerChats([chatMap], accountId: accountId);
+            notifyListeners();
+          }());
         }
 
       case Opcode.notifContact:
-        final contactMap = data['contact'];
-        if (contactMap is Map) {
-          final contact = TalerContact.fromServerMap(contactMap);
-          if (contact.id != 0) {
+        final rawContacts = <Map<dynamic, dynamic>>[
+          if (data['contact'] is Map) data['contact'] as Map,
+          if (data['contacts'] is List)
+            ...(data['contacts'] as List).whereType<Map<dynamic, dynamic>>(),
+        ];
+        final contacts = rawContacts
+            .map(TalerContact.fromServerMap)
+            .where((c) => c.id != 0)
+            .toList();
+        if (contacts.isNotEmpty) {
+          final now = DateTime.now().millisecondsSinceEpoch;
+          for (final c in contacts) {
+            _contactFetchedAt[c.id] = now;
+          }
+          unawaited(() async {
+            await _mergeContacts(contacts);
+            TalerMediaCache.instance.prefetchUrls(contacts.map((c) => c.avatarUrl));
+            notifyListeners();
+          }());
+        }
+
+      case Opcode.notifProfile:
+        // Профиль изменён с другого устройства (имя, «О себе», аватарка).
+        final rawProfile = data['profile'] is Map ? data['profile'] as Map : data;
+        if (rawProfile['contact'] is Map || rawProfile['id'] is num) {
+          final updated = TalerUserProfile.fromServerProfile(rawProfile);
+          final current = store.profile;
+          if (updated.id != 0 && (current == null || current.id == updated.id)) {
             unawaited(() async {
-              await store.saveContacts([contact]);
+              await store.saveProfile(updated);
+              await _reconcileDialogTitles();
               notifyListeners();
             }());
           }
@@ -2911,13 +3311,21 @@ class TalerClient extends ChangeNotifier {
 
       case Opcode.notifPresence:
         final presence = data['presence'];
-        final userId = (data['userId'] as num?)?.toInt();
+        final userId =
+            ((data['userId'] ?? data['contactId'] ?? data['id']) as num?)?.toInt();
         if (presence is Map) {
-          if (userId != null) {
+          // Либо {userId, presence: {status, seen}}, либо {presence: {id: {...}}}.
+          final looksSingle = presence.containsKey('seen') ||
+              presence.containsKey('status') ||
+              presence.containsKey('on');
+          if (userId != null && looksSingle) {
             unawaited(_applyPresencePush({userId: presence}));
           } else {
             unawaited(_applyPresencePush(presence));
           }
+        } else if (userId != null &&
+            (data.containsKey('seen') || data.containsKey('status'))) {
+          unawaited(_applyPresencePush({userId: data}));
         }
 
       case Opcode.notifMark:
@@ -3206,30 +3614,39 @@ class TalerClient extends ChangeNotifier {
   }
 
   Future<void> _applyPresencePush(Map<dynamic, dynamic> presence) async {
-    var changed = false;
+    final contactUpdates = <TalerContact>[];
+    final chatUpdates = <TalerChat>[];
+    final byPeer = <int, List<TalerChat>>{};
+    for (final chat in store.chats.values) {
+      final peer = chat.peerId;
+      if (chat.isDialog && peer != null) {
+        (byPeer[peer] ??= <TalerChat>[]).add(chat);
+      }
+    }
     for (final entry in presence.entries) {
       final uid = int.tryParse(entry.key.toString());
       if (uid == null || entry.value is! Map) continue;
-      final p = entry.value as Map;
-      final online = (p['status'] as num?)?.toInt() == 1;
-      final seen = normalizeEpochMs((p['seen'] as num?)?.toInt());
+      final pres = parsePresence(entry.value as Map);
       final contact = store.contacts[uid];
-      if (contact != null) {
-        await store.saveContacts([
-          contact.copyWith(isOnline: online, lastSeen: seen),
-        ]);
-        changed = true;
+      final peerChats = byPeer[uid] ?? const <TalerChat>[];
+      final wasOnline =
+          (contact?.isOnline ?? false) || peerChats.any((c) => c.isOnline);
+      // Только что ушёл из сети, а метки времени нет — значит «только что».
+      final seen = pres.seenMs ??
+          (!pres.online && wasOnline ? DateTime.now().millisecondsSinceEpoch : null);
+      if (contact != null &&
+          (contact.isOnline != pres.online || (seen != null && contact.lastSeen != seen))) {
+        contactUpdates.add(contact.copyWith(isOnline: pres.online, lastSeen: seen));
       }
-      for (final chat in store.chats.values) {
-        if (chat.peerId == uid) {
-          await store.saveChats([
-            chat.copyWith(isOnline: online, lastSeen: seen),
-          ]);
-          changed = true;
+      for (final chat in peerChats) {
+        if (chat.isOnline != pres.online || (seen != null && chat.lastSeen != seen)) {
+          chatUpdates.add(chat.copyWith(isOnline: pres.online, lastSeen: seen));
         }
       }
     }
-    if (changed) notifyListeners();
+    if (contactUpdates.isNotEmpty) await store.saveContacts(contactUpdates);
+    if (chatUpdates.isNotEmpty) await store.saveChats(chatUpdates);
+    if (contactUpdates.isNotEmpty || chatUpdates.isNotEmpty) notifyListeners();
   }
 
   /// Запускает локальный демо-режим с примерами чатов, Anti-Delete и аудита пакетов.
@@ -3429,6 +3846,9 @@ class TalerClient extends ChangeNotifier {
       _activeSessions = const [];
       _loggedInSessionEpoch = -1;
       _activeChatId = null;
+      _subscribedChatId = null;
+      _stopPresencePolling();
+      _contactFetchedAt.clear();
       _sendErrors.clear();
       _chatHasMore.clear();
       _loadingMoreChats.clear();
@@ -3454,6 +3874,7 @@ class TalerClient extends ChangeNotifier {
 
   @override
   void dispose() {
+    _stopPresencePolling();
     _connSub?.cancel();
     _pushSub?.cancel();
     for (final t in _typingClearTimers.values) {

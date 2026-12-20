@@ -10,6 +10,7 @@ import '../../core/transport/taler_session.dart';
 import '../icons/taler_icon.dart';
 import '../theme/chat_tokens.dart';
 import '../theme/taler_theme.dart';
+import 'new_chat_sheet.dart';
 
 /// Фильтр списка: папка с сервера MAX или встроенный тип чатов.
 class _ChatFilter {
@@ -69,6 +70,23 @@ class _ChatListPaneState extends State<ChatListPane> {
     _searchCtrl.dispose();
     _searchFocus.dispose();
     super.dispose();
+  }
+
+  Future<void> _openNewChat() async {
+    _searchFocus.unfocus();
+    final client = widget.client;
+    final contact = await showNewChatSheet(context, client);
+    if (contact == null || !mounted) return;
+    try {
+      final chat = await client.openDialogWith(contact);
+      if (!mounted) return;
+      widget.onOpen(chat);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Не удалось открыть чат: $e')),
+      );
+    }
   }
 
   void _onPageScroll() {
@@ -228,17 +246,28 @@ class _ChatListPaneState extends State<ChatListPane> {
                     height: widget.compact ? 56 : 54,
                     child: Padding(
                       padding: EdgeInsets.symmetric(horizontal: hPad),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          online ? 'Чаты' : 'Подключение…',
-                          style: TextStyle(
-                            fontSize: widget.compact ? 26 : 18,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: widget.compact ? -0.4 : -0.2,
-                            color: p.fg,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              online ? 'Чаты' : 'Подключение…',
+                              style: TextStyle(
+                                fontSize: widget.compact ? 26 : 18,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: widget.compact ? -0.4 : -0.2,
+                                color: p.fg,
+                              ),
+                            ),
                           ),
-                        ),
+                          TalerIconButton(
+                            icon: TalerIcons.pencil,
+                            tooltip: 'Новый чат',
+                            size: widget.compact ? 38 : 34,
+                            iconSize: widget.compact ? 20 : 18,
+                            color: p.fg2,
+                            onPressed: _openNewChat,
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -684,8 +713,7 @@ class ChatRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = TalerTheme.paletteOf(context);
-    final peer = chat.peerId != null ? client.contactById(chat.peerId!) : null;
-    final avatarUrl = chat.avatarUrl ?? peer?.avatarUrl;
+    final avatarUrl = client.avatarUrlForChat(chat);
     final hasUnread = chat.unreadCount > 0;
     final timeColor = hasUnread && !chat.isMuted ? p.accent : p.fg3;
     final avatarSize = compact ? (compactDensity ? 44.0 : 52.0) : (compactDensity ? 42.0 : 48.0);
