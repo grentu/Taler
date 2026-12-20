@@ -1637,7 +1637,12 @@ class _UpdatePageState extends State<_UpdatePage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final updater = widget.client.updater;
-      if (updater.status == UpdateStatus.idle) {
+      // Перепроверяем и после старого «последняя версия» / ошибки, иначе
+      // результат многодневной давности висит, пока процесс жив.
+      final stale = updater.status == UpdateStatus.idle ||
+          updater.status == UpdateStatus.upToDate ||
+          updater.status == UpdateStatus.error;
+      if (stale) {
         unawaited(updater.checkForUpdates(silent: false));
       }
     });

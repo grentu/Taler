@@ -82,6 +82,8 @@ class AppUpdater extends ChangeNotifier {
   String? _downloadedFilePath;
   String? _errorMessage;
   bool _downloadCancelled = false;
+  bool _checkInFlight = false;
+  DateTime? _lastCheckAt;
   StreamSubscription<List<int>>? _downloadSub;
   Completer<void>? _downloadCompleter;
 
@@ -111,6 +113,26 @@ class AppUpdater extends ChangeNotifier {
   String? get downloadedFilePath => _downloadedFilePath;
   String? get errorMessage => _errorMessage;
   String get currentVersion => _currentVersion;
+
+  /// Когда последний раз ходили за релизом (успешно или нет).
+  DateTime? get lastCheckAt => _lastCheckAt;
+
+  /// Минимальный интервал между фоновыми проверками при возврате в приложение.
+  static const Duration backgroundCheckInterval = Duration(hours: 1);
+
+  /// Тихо перепроверяет релиз, если с прошлой проверки прошло больше [minInterval].
+  ///
+  /// Процесс на Android живёт в фоне днями, а проверка раньше шла только при
+  /// холодном старте — новые релизы так и не замечались.
+  Future<void> checkIfStale({
+    Duration minInterval = backgroundCheckInterval,
+    DateTime? now,
+  }) async {
+    final last = _lastCheckAt;
+    final at = now ?? DateTime.now();
+    if (last != null && at.difference(last) < minInterval) return;
+    await checkForUpdates(silent: true);
+  }
 
   bool get hasUpdate =>
       _release != null &&
@@ -208,12 +230,23 @@ class AppUpdater extends ChangeNotifier {
 
   /// Проверяет последний релиз на GitHub (`grentu/Taler`).
   Future<void> checkForUpdates({bool silent = false}) async {
-    if (_status == UpdateStatus.checking || _status == UpdateStatus.downloading) {
+    // Ручная проверка идёт даже поверх тихой, чтобы пользователь увидел итог.
+    if ((silent && _checkInFlight) ||
+        _status == UpdateStatus.checking ||
+        _status == UpdateStatus.downloading) {
       return;
     }
     if (_injectedClient == null && Platform.environment['FLUTTER_TEST'] == 'true') {
       return;
     }
+    // Не перебиваем уже найденное/скачанное обновление тихой проверкой.
+    if (silent &&
+        (_status == UpdateStatus.needsPermission ||
+            _status == UpdateStatus.readyToInstall)) {
+      return;
+    }
+    _checkInFlight = true;
+    _lastCheckAt = DateTime.now();
 
     if (!silent) {
       _status = UpdateStatus.checking;
@@ -295,6 +328,7 @@ class AppUpdater extends ChangeNotifier {
         notifyListeners();
       }
     } finally {
+      _checkInFlight = false;
       if (ownsClient) client.close();
     }
   }

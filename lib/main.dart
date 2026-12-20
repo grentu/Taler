@@ -68,6 +68,11 @@ class _TalerAppState extends State<TalerApp> with WidgetsBindingObserver {
     _client.setAppForeground(foreground);
     if (foreground) {
       _client.wakeUp();
+      // Процесс может жить в фоне днями: без этого новый релиз не замечается
+      // до полного перезапуска приложения.
+      if (_initialized && _client.appPreferences.autoCheckUpdates) {
+        unawaited(_client.updater.checkIfStale());
+      }
     }
   }
 
