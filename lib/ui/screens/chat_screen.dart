@@ -1303,7 +1303,6 @@ class _ChatScreenState extends State<ChatScreen> {
     bool canDock,
     List<TalerMessage> allMessages,
   ) {
-    final peer = chat.peerId != null ? widget.client.contactById(chat.peerId!) : null;
     final offline = !widget.client.isDemoMode && !widget.client.isSessionReady;
     final live = !offline && (chat.isOnline || (chat.typingLabel?.isNotEmpty ?? false));
     final subtitle = offline ? 'Подключение…' : ChatTokens.chatStatus(chat);
@@ -1347,7 +1346,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             TalerAvatar(
                               seedId: chat.peerId ?? chat.id,
                               initials: chat.initials,
-                              imageUrl: chat.avatarUrl ?? peer?.avatarUrl,
+                              imageUrl: widget.client.avatarUrlForChat(chat),
                               size: 32,
                               onlineBorderColor: p.surface,
                             ),
@@ -1605,7 +1604,6 @@ class _ChatScreenState extends State<ChatScreen> {
     bool canDock,
     List<TalerMessage> allMessages,
   ) {
-    final peer = chat.peerId != null ? widget.client.contactById(chat.peerId!) : null;
     final offline = !widget.client.isDemoMode && !widget.client.isSessionReady;
     final live = !offline && (chat.isOnline || (chat.typingLabel?.isNotEmpty ?? false));
     final subtitle = offline ? 'Подключение…' : ChatTokens.chatStatus(chat);
@@ -1634,7 +1632,7 @@ class _ChatScreenState extends State<ChatScreen> {
               TalerAvatar(
                 seedId: chat.peerId ?? chat.id,
                 initials: chat.initials,
-                imageUrl: chat.avatarUrl ?? peer?.avatarUrl,
+                imageUrl: widget.client.avatarUrlForChat(chat),
                 size: _mobile ? 36 : 40,
                 onlineBorderColor: p.bg2,
               ),
@@ -2816,9 +2814,6 @@ class _ForwardChatPickerSheetState extends State<_ForwardChatPickerSheet> {
                     itemCount: filtered.length,
                     itemBuilder: (ctx, i) {
                       final chat = filtered[i];
-                      final peer = chat.peerId != null
-                          ? widget.client.contactById(chat.peerId!)
-                          : null;
                       return Material(
                         color: Colors.transparent,
                         child: InkWell(
@@ -2835,7 +2830,7 @@ class _ForwardChatPickerSheetState extends State<_ForwardChatPickerSheet> {
                                 TalerAvatar(
                                   seedId: chat.peerId ?? chat.id,
                                   initials: chat.initials,
-                                  imageUrl: chat.avatarUrl ?? peer?.avatarUrl,
+                                  imageUrl: widget.client.avatarUrlForChat(chat),
                                   size: 42,
                                 ),
                                 const SizedBox(width: 12),

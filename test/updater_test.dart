@@ -162,6 +162,39 @@ void main() {
       updater.dispose();
     });
 
+    test('checkIfStale re-checks a long-lived process at most once per interval', () async {
+      var requests = 0;
+      var tag = 'v1.2.11';
+      final client = MockClient((req) async {
+        requests++;
+        return _jsonResponse(_sampleReleaseJson(tag: tag));
+      });
+      final updater = AppUpdater(
+        httpClient: client,
+        currentVersion: '1.2.11',
+        isAndroidOverride: true,
+        isWindowsOverride: false,
+        androidAbiProvider: () async => 'arm64-v8a',
+      );
+      addTearDown(updater.dispose);
+
+      // Первая проверка всегда идёт.
+      await updater.checkIfStale();
+      expect(requests, 1);
+      expect(updater.hasUpdate, isFalse);
+
+      // Сразу после — не дёргаем GitHub повторно.
+      await updater.checkIfStale();
+      expect(requests, 1);
+
+      // Через пару часов вышел релиз: возврат в приложение его находит.
+      tag = 'v1.2.12';
+      await updater.checkIfStale(now: DateTime.now().add(const Duration(hours: 2)));
+      expect(requests, 2);
+      expect(updater.status, UpdateStatus.available);
+      expect(updater.release?.version, '1.2.12');
+    });
+
     test('downloadAndInstall handles Android needs_permission then cached retry', () async {
       final tempDir = await Directory.systemTemp.createTemp('taler_ota_android_');
       addTearDown(() async {

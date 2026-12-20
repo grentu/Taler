@@ -44,6 +44,22 @@ abstract final class ChatTokens {
     return x.year == y.year && x.month == y.month && x.day == y.day;
   }
 
+  /// «5 минут назад», «21 минуту назад», «3 минуты назад».
+  static String _minutesAgo(int minutes) {
+    final n = minutes.abs();
+    final mod10 = n % 10;
+    final mod100 = n % 100;
+    final String word;
+    if (mod10 == 1 && mod100 != 11) {
+      word = 'минуту';
+    } else if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) {
+      word = 'минуты';
+    } else {
+      word = 'минут';
+    }
+    return '$n $word назад';
+  }
+
   static int _daysAgo(int ms) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -91,8 +107,13 @@ abstract final class ChatTokens {
     if (typing != null && typing.isNotEmpty) return typing;
     if (chat.isChannel) return '${chat.participantsCount} подписчиков';
     if (chat.isGroup) return '${chat.participantsCount} участников';
-    if (chat.isOnline) return 'в сети';
-    final seenMs = normalizeEpochMs(chat.lastSeen);
+    return lastSeenLabel(online: chat.isOnline, lastSeen: chat.lastSeen);
+  }
+
+  /// "в сети", "был(а) только что", "был(а) 5 минут назад", "был(а) вчера в 17:40"…
+  static String lastSeenLabel({required bool online, int? lastSeen}) {
+    if (online) return 'в сети';
+    final seenMs = normalizeEpochMs(lastSeen);
     if (seenMs != null && seenMs > 0) {
       final seenDate = DateTime.fromMillisecondsSinceEpoch(seenMs);
       // Защита от некорректных нулевых/эпохальных значений (< 2010 года).
@@ -100,6 +121,9 @@ abstract final class ChatTokens {
       final diff = DateTime.now().difference(seenDate);
       if (diff.inSeconds >= -60 && diff.inMinutes < 2) {
         return 'был(а) только что';
+      }
+      if (diff.inMinutes < 60) {
+        return 'был(а) ${_minutesAgo(diff.inMinutes)}';
       }
       final ago = _daysAgo(seenMs);
       if (ago <= 0) return 'был(а) в ${time(seenMs)}';

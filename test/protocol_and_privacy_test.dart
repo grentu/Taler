@@ -872,4 +872,214 @@ void main() {
       expect(TalerMediaCache.isTrustedMaxMediaHost('notoneme.ru'), isFalse);
     });
   });
+
+  group('v1.2.17 presence, avatars & chat state regressions', () {
+    Future<TalerClient> makeClient(LocalStore store) async {
+      final client = TalerClient(
+        privacySettings: PrivacySettings(),
+        spoofingService: SpoofingService(),
+        auditLog: WireAuditLog(),
+        store: store,
+      );
+      addTearDown(client.dispose);
+      return client;
+    }
+
+    Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 20));
+
+    test('parsePresence understands every MAX presence shape', () {
+      expect(parsePresence({'status': 1, 'seen': 1763544000}).online, isTrue);
+      expect(parsePresence({'status': 1, 'seen': 1763544000}).seenMs, 1763544000000);
+      expect(parsePresence({'on': 'ON'}).online, isTrue);
+      expect(parsePresence({'online': true}).online, isTrue);
+      expect(parsePresence({'seen': 1763544000}).online, isFalse);
+      expect(parsePresence({'status': 0}).seenMs, isNull);
+    });
+
+    test('lastSeenLabel shows minutes for the last hour', () {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      expect(ChatTokens.lastSeenLabel(online: true), 'в сети');
+      expect(ChatTokens.lastSeenLabel(online: false, lastSeen: now - 5 * 60000), 'был(а) 5 минут назад');
+      expect(ChatTokens.lastSeenLabel(online: false, lastSeen: now - 21 * 60000), 'был(а) 21 минуту назад');
+      expect(ChatTokens.lastSeenLabel(online: false, lastSeen: now - 3 * 60000), 'был(а) 3 минуты назад');
+      expect(ChatTokens.lastSeenLabel(online: false), 'был(а) недавно');
+    });
+
+    test('presence push flips dialog online/offline for peers without a contact record', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final store = LocalStore();
+      await store.init();
+      await store.saveProfile(const TalerUserProfile(id: 10, firstName: 'Я'));
+      await store.saveChats([
+        const TalerChat(id: 801, type: 'DIALOG', title: 'Анна', peerId: 30),
+      ]);
+      final client = await makeClient(store);
+
+      await client.debugHandlePush(
+        const TalerPacket(
+          cmd: CmdType.push,
+          seq: 1,
+          opcode: Opcode.notifPresence,
+          payload: <String, dynamic>{
+            'userId': 30,
+            'presence': <String, dynamic>{'status': 1, 'seen': 1763544000},
+          },
+        ),
+      );
+      await settle();
+      expect(store.chats[801]!.isOnline, isTrue);
+
+      await client.debugHandlePush(
+        const TalerPacket(
+          cmd: CmdType.push,
+          seq: 2,
+          opcode: Opcode.notifPresence,
+          payload: <String, dynamic>{
+            'presence': <String, dynamic>{
+              '30': <String, dynamic>{'seen': 1763545000},
+            },
+          },
+        ),
+      );
+      await settle();
+      expect(store.chats[801]!.isOnline, isFalse);
+      expect(store.chats[801]!.lastSeen, 1763545000000);
+    });
+
+    test('contact push refreshes the dialog avatar and keeps presence', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final store = LocalStore();
+      await store.init();
+      await store.saveProfile(const TalerUserProfile(id: 10, firstName: 'Я'));
+      await store.saveContacts(const [
+        TalerContact(
+          id: 40,
+          firstName: 'Олег',
+          avatarUrl: 'https://i.oneme.ru/old.jpg',
+          isOnline: true,
+        ),
+      ]);
+      await store.saveChats([
+        const TalerChat(
+          id: 802,
+          type: 'DIALOG',
+          title: 'Олег',
+          peerId: 40,
+          avatarUrl: 'https://i.oneme.ru/old.jpg',
+          isOnline: true,
+        ),
+      ]);
+      final client = await makeClient(store);
+
+      await client.debugHandlePush(
+        const TalerPacket(
+          cmd: CmdType.push,
+          seq: 3,
+          opcode: Opcode.notifContact,
+          payload: <String, dynamic>{
+            'contact': <String, dynamic>{
+              'id': 40,
+              'baseUrl': 'https://i.oneme.ru/new.jpg',
+              'names': [
+                <String, dynamic>{'type': 'ONEME', 'firstName': 'Олег', 'lastName': 'Петров'},
+              ],
+            },
+          },
+        ),
+      );
+      await settle();
+
+      final chat = store.chats[802]!;
+      expect(chat.avatarUrl, 'https://i.oneme.ru/new.jpg');
+      expect(client.avatarUrlForChat(chat), 'https://i.oneme.ru/new.jpg');
+      expect(chat.title, 'Олег Петров');
+      expect(store.contacts[40]!.isOnline, isTrue, reason: 'profile update must not reset presence');
+    });
+
+    test('chat push without config keeps pin, mute and presence', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final store = LocalStore();
+      await store.init();
+      await store.saveProfile(const TalerUserProfile(id: 10, firstName: 'Я'));
+      await store.saveChats([
+        const TalerChat(
+          id: 803,
+          type: 'DIALOG',
+          title: 'Мария',
+          peerId: 50,
+          favIndex: 2,
+          isMuted: true,
+          isOnline: true,
+          unreadCount: 4,
+        ),
+      ]);
+      final client = await makeClient(store);
+
+      await client.debugHandlePush(
+        const TalerPacket(
+          cmd: CmdType.push,
+          seq: 4,
+          opcode: Opcode.notifChat,
+          payload: <String, dynamic>{
+            'chat': <String, dynamic>{
+              'id': 803,
+              'type': 'DIALOG',
+              'participants': <String, dynamic>{'10': 0, '50': 0},
+            },
+          },
+        ),
+      );
+      await settle();
+
+      final chat = store.chats[803]!;
+      expect(chat.favIndex, 2);
+      expect(chat.isMuted, isTrue);
+      expect(chat.isOnline, isTrue);
+      expect(chat.unreadCount, 4);
+      expect(chat.title, 'Мария');
+
+      // Удалённый чат исчезает из списка.
+      await client.debugHandlePush(
+        const TalerPacket(
+          cmd: CmdType.push,
+          seq: 5,
+          opcode: Opcode.notifChat,
+          payload: <String, dynamic>{
+            'chat': <String, dynamic>{'id': 803, 'type': 'DIALOG', 'status': 'REMOVED'},
+          },
+        ),
+      );
+      await settle();
+      expect(store.chats[803], isNull);
+    });
+
+    test('openDialogWith reuses an existing dialog or derives id from XOR', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final store = LocalStore();
+      await store.init();
+      await store.saveProfile(const TalerUserProfile(id: 10, firstName: 'Я'));
+      await store.saveCredentials('token', 10);
+      await store.saveChats([
+        const TalerChat(id: 804, type: 'DIALOG', title: 'Иван', peerId: 60),
+      ]);
+      await store.saveContacts(const [
+        TalerContact(id: 60, firstName: 'Иван'),
+        TalerContact(id: 61, firstName: 'Пётр', isOnline: true),
+        TalerContact(id: 62, firstName: 'Антон'),
+      ]);
+      final client = await makeClient(store);
+
+      final existing = await client.openDialogWith(store.contacts[60]!);
+      expect(existing.id, 804);
+
+      final fresh = await client.openDialogWith(store.contacts[61]!);
+      expect(fresh.id, 10 ^ 61);
+      expect(fresh.peerId, 61);
+      expect(store.chats[10 ^ 61], isNotNull);
+
+      final people = client.contactsForNewChat;
+      expect(people.first.id, 61, reason: 'online contacts come first');
+      expect(people.any((c) => c.id == 10), isFalse);
+    });
+  });
 }

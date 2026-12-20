@@ -1,6 +1,12 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+String? _nonEmpty(Object? value) {
+  if (value is! String) return null;
+  final trimmed = value.trim();
+  return trimmed.isEmpty ? null : trimmed;
+}
+
 String _firstSymbol(String value) {
   final trimmed = value.trim();
   if (trimmed.isEmpty) return '';
@@ -15,6 +21,25 @@ int? normalizeEpochMs(int? raw) {
     return raw * 1000;
   }
   return raw;
+}
+
+/// Разбирает объект присутствия MAX (`presence`) в пару «в сети» + «был(а) в» (мс).
+///
+/// Сервер присылает разные формы: `{status: 1, seen: <сек>}`, `{on: 'ON'}`,
+/// `{online: true}` или просто `{seen: ...}` (тогда пользователь не в сети).
+({bool online, int? seenMs}) parsePresence(Map<dynamic, dynamic> p) {
+  final status = p['status'];
+  final on = p['on'] ?? p['state'];
+  final online = (status is num && status.toInt() == 1) ||
+      (status is String && status.toUpperCase() == 'ON') ||
+      (on is String && on.toUpperCase() == 'ON') ||
+      (on is num && on.toInt() == 1) ||
+      p['online'] == true;
+  final rawSeen = p['seen'] ?? p['lastSeen'];
+  return (
+    online: online,
+    seenMs: normalizeEpochMs(rawSeen is num ? rawSeen.toInt() : null),
+  );
 }
 
 /// Извлекает массив амплитуд волны голосового сообщения из `wave` протокола MAX.
@@ -163,7 +188,7 @@ class TalerUserProfile {
       firstName: firstName,
       lastName: lastName,
       phone: contact['phone']?.toString(),
-      avatarUrl: contact['baseUrl'] as String?,
+      avatarUrl: _nonEmpty(contact['baseUrl']) ?? _nonEmpty(contact['baseRawUrl']),
       description: contact['description'] as String?,
     );
   }
@@ -215,6 +240,7 @@ class TalerContact {
     String? lastName,
     int? phone,
     String? avatarUrl,
+    bool clearAvatar = false,
     bool? isOnline,
     int? lastSeen,
     bool? isOfficial,
@@ -224,7 +250,7 @@ class TalerContact {
       firstName: firstName ?? this.firstName,
       lastName: lastName ?? this.lastName,
       phone: phone ?? this.phone,
-      avatarUrl: avatarUrl ?? this.avatarUrl,
+      avatarUrl: clearAvatar ? null : (avatarUrl ?? this.avatarUrl),
       isOnline: isOnline ?? this.isOnline,
       lastSeen: lastSeen ?? this.lastSeen,
       isOfficial: isOfficial ?? this.isOfficial,
@@ -294,7 +320,7 @@ class TalerContact {
       firstName: firstName,
       lastName: lastName,
       phone: (map['phone'] as num?)?.toInt(),
-      avatarUrl: map['baseUrl'] as String?,
+      avatarUrl: _nonEmpty(map['baseUrl']) ?? _nonEmpty(map['baseRawUrl']),
       isOfficial: isOfficial,
     );
   }
@@ -762,6 +788,7 @@ class TalerChat {
     String? type,
     String? title,
     String? avatarUrl,
+    bool clearAvatar = false,
     int? peerId,
     String? lastMessageText,
     int? lastMessageTime,
@@ -782,7 +809,7 @@ class TalerChat {
       id: id,
       type: type ?? this.type,
       title: title ?? this.title,
-      avatarUrl: avatarUrl ?? this.avatarUrl,
+      avatarUrl: clearAvatar ? null : (avatarUrl ?? this.avatarUrl),
       peerId: peerId ?? this.peerId,
       lastMessageText: lastMessageText ?? this.lastMessageText,
       lastMessageTime: lastMessageTime ?? this.lastMessageTime,

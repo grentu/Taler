@@ -70,7 +70,7 @@ class _ChatInfoPanelState extends State<ChatInfoPanel> {
     final status = ChatTokens.chatStatus(chat);
     final statusLive = chat.isOnline || (chat.typingLabel?.isNotEmpty ?? false);
     final anti = client.privacySettings.antiDelete;
-    final avatarUrl = chat.avatarUrl ?? peer?.avatarUrl;
+    final avatarUrl = client.avatarUrlForChat(chat);
     final mediaPad = MediaQuery.paddingOf(context);
 
     final body = ListView(
@@ -317,7 +317,11 @@ class _ChatInfoPanelState extends State<ChatInfoPanel> {
           final contact = client.contactById(id);
           final isMe = id == myId;
           final name = isMe ? myName : client.senderDisplayName(id, chatId: widget.chat.id);
-          final online = contact?.isOnline ?? false;
+          // Себя показываем «в сети», остальных — по реальному присутствию.
+          final online = isMe ? !client.privacySettings.ghostModeOnline : (contact?.isOnline ?? false);
+          final statusText = isMe
+              ? (online ? 'в сети' : 'невидимка')
+              : ChatTokens.lastSeenLabel(online: online, lastSeen: contact?.lastSeen);
           return Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
             child: Row(
@@ -342,7 +346,7 @@ class _ChatInfoPanelState extends State<ChatInfoPanel> {
                         style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: p.fg),
                       ),
                       Text(
-                        online ? 'в сети' : 'был(а) недавно',
+                        statusText,
                         style: TextStyle(fontSize: 12, color: online ? p.accent : p.fg3),
                       ),
                     ],
